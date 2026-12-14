@@ -8,7 +8,6 @@ turnaround time.
 """
 
 import time
-from collections.abc import Callable
 
 # 8 data bits + 1 start + 1 stop (8N1); 8E1 / 8N2 are 11 bits
 BITS_PER_CHAR_8N1 = 10
@@ -32,25 +31,37 @@ def compute_reply_delay_s(
     )
 
 
-def build_bus_timing_tracer(
-    baudrate: int, turnaround_ms: float, sleep: Callable[[float], None] = time.sleep
-) -> Callable[[bool, bytes], bytes]:
-    """Return a pymodbus `trace_packet` hook that delays every outgoing reply.
+# Modbus RTU frame = slave address + function code + PDU data + 2-byte CRC
+RTU_FRAME_OVERHEAD_BYTES = 4
 
-    Incoming bytes are counted until the next reply, because pymodbus may hand a
-    request over in more than one chunk. The sleep blocks the server thread on
-    purpose: an RS-485 slave answers one request at a time, so nothing else on
-    this port could proceed during that time anyway.
+
+class BusTimingTracer:
+    """pymodbus trace hooks that hold every reply for its real-line duration.
+
+    The request size is taken from the request pymodbus actually decoded
+    (`trace_request_pdu`), not from raw received bytes, so a frame the server
+    discards (bad CRC, partial frame, noise) never inflates the next reply's
+    delay. The sleep blocks the server thread on purpose: an RS-485 slave
+    answers one request at a time, so nothing else on this port could proceed
+    during that time anyway.
     """
-    received_bytes = 0
 
-    def delay_reply(is_sending: bool, packet: bytes) -> bytes:
-        nonlocal received_bytes
+    def __init__(self, baudrate, turnaround_ms, sleep=time.sleep):
+        self.baudrate = baudrate
+        self.turnaround_ms = turnaround_ms
+        self._sleep = sleep
+        self._request_bytes = 0
+
+    def trace_request_pdu(self, is_sending, pdu):
+        """pymodbus `trace_pdu` hook: remember the size of each accepted request."""
         if not is_sending:
-            received_bytes += len(packet)
-            return packet
-        sleep(compute_reply_delay_s(received_bytes, len(packet), baudrate, turnaround_ms))
-        received_bytes = 0
-        return packet
+            self._request_bytes = len(pdu.encode()) + RTU_FRAME_OVERHEAD_BYTES
+        return pdu
 
-    return delay_reply
+    def delay_reply(self, is_sending, packet):
+        """pymodbus `trace_packet` hook: sleep before each outgoing reply."""
+        if is_sending:
+            self._sleep(
+                compute_reply_delay_s(self._request_bytes, len(packet), self.baudrate, self.turnaround_ms)
+            )
+        return packet

@@ -12,7 +12,7 @@ from pymodbus.server import StartSerialServer
 from handler.load_schedule_handler import LoadScheduleConfigError
 from simulator.generic_simulator import GenericModbusSimulator
 from simulator.simulation_world import SimulationWorld
-from utils.bus_timing import build_bus_timing_tracer
+from utils.bus_timing import BusTimingTracer
 
 
 def load_yaml(file_path):
@@ -77,8 +77,11 @@ def start_server_for_port(port, slave_context_map, bus_timing_baudrate=None, tur
         f"for slaves: {list(slave_context_map.keys())}"
     )
     trace_packet = None
+    trace_pdu = None
     if bus_timing_baudrate:
-        trace_packet = build_bus_timing_tracer(bus_timing_baudrate, turnaround_ms)
+        bus_timing = BusTimingTracer(bus_timing_baudrate, turnaround_ms)
+        trace_packet = bus_timing.delay_reply
+        trace_pdu = bus_timing.trace_request_pdu
         print(
             f"[INFO] Bus timing on {port}: {bus_timing_baudrate} baud 8N1, "
             f"turnaround {turnaround_ms:g} ms"
@@ -92,6 +95,7 @@ def start_server_for_port(port, slave_context_map, bus_timing_baudrate=None, tur
         stopbits=1,
         timeout=1,
         trace_packet=trace_packet,
+        trace_pdu=trace_pdu,
     )
 
 

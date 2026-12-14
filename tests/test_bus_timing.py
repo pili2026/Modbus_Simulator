@@ -1,6 +1,8 @@
 import unittest
 
-from utils.bus_timing import build_bus_timing_tracer, compute_frame_time_s, compute_reply_delay_s
+from pymodbus.pdu.register_message import ReadHoldingRegistersRequest
+
+from utils.bus_timing import BusTimingTracer, compute_frame_time_s, compute_reply_delay_s
 
 
 class BusTimingTest(unittest.TestCase):
@@ -13,29 +15,28 @@ class BusTimingTest(unittest.TestCase):
         delay_s = compute_reply_delay_s(8, 125, 9600, turnaround_ms=20)
         self.assertAlmostEqual(delay_s, 0.1658, places=3)
 
-    def test_tracer_sums_request_chunks_and_delays_only_replies(self):
+    def test_reply_is_delayed_by_the_decoded_request_and_its_own_length(self):
         sleeps = []
-        tracer = build_bus_timing_tracer(9600, turnaround_ms=20, sleep=sleeps.append)
+        tracer = BusTimingTracer(9600, turnaround_ms=20, sleep=sleeps.append)
+        request = ReadHoldingRegistersRequest(address=0, count=60, dev_id=1)
 
-        self.assertEqual(tracer(False, b"\x01\x03\x00\x00"), b"\x01\x03\x00\x00")
-        self.assertEqual(tracer(False, b"\x00\x3c\x45\xdb"), b"\x00\x3c\x45\xdb")
-        self.assertEqual(sleeps, [])
-
+        self.assertIs(tracer.trace_request_pdu(False, request), request)
         reply = bytes(125)
-        self.assertIs(tracer(True, reply), reply)
+        self.assertIs(tracer.delay_reply(True, reply), reply)
+
         self.assertEqual(len(sleeps), 1)
         self.assertAlmostEqual(sleeps[0], compute_reply_delay_s(8, 125, 9600, 20))
 
-    def test_tracer_starts_counting_afresh_after_each_reply(self):
+    def test_received_raw_bytes_never_add_to_the_delay(self):
+        # A discarded frame (bad CRC, noise) reaches trace_packet but never trace_pdu.
         sleeps = []
-        tracer = build_bus_timing_tracer(19200, turnaround_ms=0, sleep=sleeps.append)
+        tracer = BusTimingTracer(9600, turnaround_ms=0, sleep=sleeps.append)
 
-        tracer(False, bytes(8))
-        tracer(True, bytes(7))
-        tracer(False, bytes(8))
-        tracer(True, bytes(7))
+        tracer.delay_reply(False, bytes(200))
+        tracer.trace_request_pdu(False, ReadHoldingRegistersRequest(address=0, count=1, dev_id=1))
+        tracer.delay_reply(True, bytes(7))
 
-        self.assertAlmostEqual(sleeps[0], sleeps[1])
+        self.assertAlmostEqual(sleeps[0], compute_reply_delay_s(8, 7, 9600, 0))
 
 
 if __name__ == "__main__":
