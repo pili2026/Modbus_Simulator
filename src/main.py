@@ -12,6 +12,7 @@ from pymodbus.server import StartSerialServer
 from handler.load_schedule_handler import LoadScheduleConfigError
 from simulator.generic_simulator import GenericModbusSimulator
 from simulator.simulation_world import SimulationWorld
+from utils.bus_timing import build_bus_timing_tracer
 
 
 def load_yaml(file_path):
@@ -69,12 +70,19 @@ def load_all_devices(device_config_path: str, model_base_dir: str) -> dict:
     return port_slave_map
 
 
-def start_server_for_port(port, slave_context_map):
+def start_server_for_port(port, slave_context_map, bus_timing_baudrate=None, turnaround_ms=0.0):
     context = ModbusServerContext(slaves=slave_context_map, single=False)
     print(
         f"[INFO] Starting RTU server on port: {port} "
         f"for slaves: {list(slave_context_map.keys())}"
     )
+    trace_packet = None
+    if bus_timing_baudrate:
+        trace_packet = build_bus_timing_tracer(bus_timing_baudrate, turnaround_ms)
+        print(
+            f"[INFO] Bus timing on {port}: {bus_timing_baudrate} baud 8N1, "
+            f"turnaround {turnaround_ms:g} ms"
+        )
     StartSerialServer(
         context=context,
         port=port,
@@ -83,6 +91,7 @@ def start_server_for_port(port, slave_context_map):
         parity="N",
         stopbits=1,
         timeout=1,
+        trace_packet=trace_packet,
     )
 
 
@@ -105,6 +114,22 @@ def main():
         default=None,
         help="Optional simulation scenario YAML (faults/delay overrides)",
     )
+    parser.add_argument(
+        "--bus-timing-baud",
+        type=int,
+        default=None,
+        help=(
+            "Hold each reply for the time the request and reply would take on a real "
+            "RS-485 line at this baud rate (8N1). Off by default; use it on socat ptys, "
+            "which have no wire timing, when measuring polling capacity."
+        ),
+    )
+    parser.add_argument(
+        "--turnaround-ms",
+        type=float,
+        default=20.0,
+        help="Device turnaround added to each reply when --bus-timing-baud is set (default: 20)",
+    )
 
     args = parser.parse_args()
     try:
@@ -119,7 +144,7 @@ def main():
     for port, slave_map in port_slave_map.items():
         thread = threading.Thread(
             target=start_server_for_port,
-            args=(port, slave_map),
+            args=(port, slave_map, args.bus_timing_baud, args.turnaround_ms),
             daemon=True,
         )
         thread.start()
