@@ -41,6 +41,50 @@ and interleaved. The simulator file uses `/tmp/ttyV1` and the Talos file
 `TECO_VFD` is an inverter: Talos treats it as a critical device and writes its
 startup frequency on boot, which the simulator accepts.
 
+## Communication faults
+
+To see what unreachable devices cost the rest of the bus, give some devices a
+communication fault. They stop answering entirely, as a device with a cut
+RS-485 cable or no power does, so Talos waits out its timeout on each request.
+
+```bash
+python bin/generate_load_test.py --device-count 8 \
+    --mix TECO_VFD:2,ADTEK_CPM10:1,JY_DAM0816D:1 \
+    --offline TECO_VFD:2 --flapping ADTEK_CPM10:1 \
+    --flap-online-s 90 --flap-offline-s 60 \
+    --site-output res/sites/load_test_8_faults.yml \
+    --talos-output /tmp/load_test_8_faults.talos_modbus_device.yml \
+    --faulty-devices-output /tmp/load_test_8_faults.faulty.txt
+```
+
+- `--offline MODEL:N,...`: the last N devices of that model never answer.
+- `--flapping MODEL:N,...`: the N devices before those answer for
+  `--flap-online-s`, then stay silent for `--flap-offline-s`, repeating. Several
+  flapping devices are spread over one cycle so they do not drop off together.
+- `--faulty-devices-output`: the faulted devices' Talos ids (`MODEL_SLAVEID`),
+  one per line, for Talos' `collect_metrics.py --faulty-devices-file`.
+
+Talos' config still lists every device, so Talos keeps trying to reach them.
+In the site file each faulted device gets a `comm_fault` block, which can also
+be written by hand:
+
+```yaml
+  - id: TECO_VFD
+    serial_port: /tmp/ttyV1
+    slave_id: 8
+    model_file: vfd_config/teco.yml
+    comm_fault:
+      mode: flapping   # or: offline (no other keys)
+      online_s: 90
+      offline_s: 60
+      phase_s: 0       # optional shift into the cycle
+```
+
+The cycle is timed from simulator start, beginning online. When a port has any
+`comm_fault`, its server runs with `ignore_missing_slaves`, so requests to a
+slave id the site does not define are also left unanswered instead of getting
+an exception reply.
+
 ## Run
 
 1. Stop the scenario currently using the socat pair, and keep a copy of

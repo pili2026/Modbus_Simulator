@@ -13,6 +13,7 @@ from handler.load_schedule_handler import LoadScheduleConfigError
 from simulator.generic_simulator import GenericModbusSimulator
 from simulator.simulation_world import SimulationWorld
 from utils.bus_timing import BusTimingTracer
+from utils.comm_fault import CommFaultConfigError, CommFaultServerContext, parse_comm_fault
 
 
 def load_yaml(file_path):
@@ -65,17 +66,40 @@ def load_simulation(
     return port_slave_map, world
 
 
+def load_comm_faults(device_config_path: str) -> dict:
+    """Read the `comm_fault` blocks of a site file, by port and then slave id."""
+    device_data = load_yaml(device_config_path)
+    fault_by_slave_by_port = defaultdict(dict)
+    for device in device_data.get("devices", []):
+        if "comm_fault" not in device:
+            continue
+        slave_id = int(device["slave_id"])
+        device_label = f"{device['id']}_{slave_id}"
+        fault_by_slave_by_port[device["serial_port"]][slave_id] = parse_comm_fault(
+            device["comm_fault"], device_label
+        )
+    return fault_by_slave_by_port
+
+
 def load_all_devices(device_config_path: str, model_base_dir: str) -> dict:
     port_slave_map, _ = load_simulation(device_config_path, model_base_dir)
     return port_slave_map
 
 
-def start_server_for_port(port, slave_context_map, bus_timing_baudrate=None, turnaround_ms=0.0):
-    context = ModbusServerContext(slaves=slave_context_map, single=False)
+def start_server_for_port(
+    port, slave_context_map, bus_timing_baudrate=None, turnaround_ms=0.0, fault_by_slave=None
+):
     print(
         f"[INFO] Starting RTU server on port: {port} "
         f"for slaves: {list(slave_context_map.keys())}"
     )
+    has_comm_faults = bool(fault_by_slave)
+    if has_comm_faults:
+        context = CommFaultServerContext(slave_context_map, fault_by_slave)
+        for slave_id, fault in sorted(fault_by_slave.items()):
+            print(f"[INFO] Communication fault on {port} slave {slave_id}: {fault.describe()}")
+    else:
+        context = ModbusServerContext(slaves=slave_context_map, single=False)
     trace_packet = None
     trace_pdu = None
     if bus_timing_baudrate:
@@ -96,6 +120,8 @@ def start_server_for_port(port, slave_context_map, bus_timing_baudrate=None, tur
         timeout=1,
         trace_packet=trace_packet,
         trace_pdu=trace_pdu,
+        # A silent slave must not answer at all, not even with an exception reply.
+        ignore_missing_slaves=has_comm_faults,
     )
 
 
@@ -143,12 +169,23 @@ def main():
     except LoadScheduleConfigError as exc:
         print(f"[ERROR] invalid load_schedule: {exc}", file=sys.stderr, flush=True)
         sys.exit(2)
+    try:
+        fault_by_slave_by_port = load_comm_faults(args.config)
+    except CommFaultConfigError as exc:
+        print(f"[ERROR] invalid comm_fault: {exc}", file=sys.stderr, flush=True)
+        sys.exit(2)
 
     threads = []
     for port, slave_map in port_slave_map.items():
         thread = threading.Thread(
             target=start_server_for_port,
-            args=(port, slave_map, args.bus_timing_baud, args.turnaround_ms),
+            args=(
+                port,
+                slave_map,
+                args.bus_timing_baud,
+                args.turnaround_ms,
+                fault_by_slave_by_port.get(port),
+            ),
             daemon=True,
         )
         thread.start()

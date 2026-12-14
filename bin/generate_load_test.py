@@ -18,6 +18,13 @@ Usage:
 
 Then run the simulator with wire timing, so the pty behaves like a real line:
     python src/main.py --config res/sites/load_test_30.yml --bus-timing-baud 9600
+
+Communication faults: `--offline TECO_VFD:2` makes the last two TECO_VFD on the
+bus never answer, and `--flapping ADTEK_CPM10:1` makes one meter alternate
+between answering (--flap-online-s) and silence (--flap-offline-s). Talos still
+polls every device, so these show what unreachable devices cost the rest of the
+bus. `--faulty-devices-output` lists their Talos device ids (MODEL_SLAVEID), one
+per line, for the metrics collector to report separately.
 """
 
 import argparse
@@ -46,18 +53,43 @@ MODEL_BY_NAME = {
 
 
 @dataclass(frozen=True)
+class FlappingTiming:
+    online_s: float
+    offline_s: float
+
+
+@dataclass(frozen=True)
+class CommFaultPlan:
+    """Which models get faulted devices, and how many: offline never answer, flapping come and go."""
+
+    offline_count_by_model: dict
+    flapping_count_by_model: dict
+    flapping_timing: FlappingTiming
+
+
+@dataclass(frozen=True)
 class LoadTestDevice:
     model_name: str
     slave_id: int
+    # Rendered as the site entry's comm_fault block; None for a device that always answers.
+    comm_fault: dict | None = None
 
 
 def main():
     args = parse_args()
     weight_by_model = parse_mix(args.mix)
-    devices = assign_devices(args.device_count, weight_by_model)
+    fault_plan = CommFaultPlan(
+        offline_count_by_model=parse_fault_counts(args.offline, weight_by_model, "--offline"),
+        flapping_count_by_model=parse_fault_counts(args.flapping, weight_by_model, "--flapping"),
+        flapping_timing=FlappingTiming(online_s=args.flap_online_s, offline_s=args.flap_offline_s),
+    )
+    devices = assign_comm_faults(assign_devices(args.device_count, weight_by_model), fault_plan)
     write_text(args.site_output, render_simulator_site(devices, args.simulator_port))
     write_text(args.talos_output, render_talos_modbus_device(devices, args.talos_port, args.baudrate))
+    if args.faulty_devices_output is not None:
+        write_text(args.faulty_devices_output, render_faulty_device_ids(devices))
     print(f"Wrote {len(devices)} devices: {summarize_mix(devices)}")
+    print(f"  communication faults: {summarize_comm_faults(devices)}")
     print(f"  simulator site: {args.site_output}")
     print(f"  Talos config:   {args.talos_output}")
 
@@ -70,6 +102,11 @@ def parse_args():
         default="ADTEK_CPM10:1",
         help=f"MODEL:WEIGHT,... from {', '.join(MODEL_BY_NAME)} (default: ADTEK_CPM10:1)",
     )
+    parser.add_argument("--offline", default="", help="MODEL:COUNT,... devices that never answer")
+    parser.add_argument("--flapping", default="", help="MODEL:COUNT,... devices that keep dropping off and back")
+    parser.add_argument("--flap-online-s", type=float, default=90.0, help="How long a flapping device answers")
+    parser.add_argument("--flap-offline-s", type=float, default=60.0, help="How long a flapping device is silent")
+    parser.add_argument("--faulty-devices-output", type=Path, default=None, help="Write faulted Talos device ids here")
     parser.add_argument("--simulator-port", default="/tmp/ttyV1")
     parser.add_argument("--talos-port", default="/tmp/ttyV0")
     parser.add_argument("--baudrate", type=int, default=9600, help="Baud rate written to the Talos bus")
@@ -78,6 +115,8 @@ def parse_args():
     args = parser.parse_args()
     if not 1 <= args.device_count <= MAX_SLAVE_ID:
         parser.error(f"--device-count must be within 1..{MAX_SLAVE_ID} (one RS-485 bus)")
+    if args.flap_online_s <= 0 or args.flap_offline_s <= 0:
+        parser.error("--flap-online-s and --flap-offline-s must be above 0")
     return args
 
 
@@ -92,6 +131,19 @@ def parse_mix(mix_text):
             raise SystemExit(f"Weight for {model_name} must be at least 1")
         weight_by_model[model_name] = weight
     return weight_by_model
+
+
+def parse_fault_counts(fault_text, weight_by_model, option_name):
+    count_by_model = {}
+    for entry in filter(None, (part.strip() for part in fault_text.split(","))):
+        model_name, _, count_text = entry.partition(":")
+        if model_name not in weight_by_model:
+            raise SystemExit(f"{option_name}: {model_name!r} is not in --mix ({', '.join(weight_by_model)})")
+        count = int(count_text or 1)
+        if count < 1:
+            raise SystemExit(f"{option_name}: count for {model_name} must be at least 1")
+        count_by_model[model_name] = count
+    return count_by_model
 
 
 def assign_devices(device_count, weight_by_model):
@@ -113,6 +165,48 @@ def assign_devices(device_count, weight_by_model):
     return devices
 
 
+def assign_comm_faults(devices, fault_plan):
+    """Fault the last devices of each model on the bus: offline ones last, flapping ones before them.
+
+    Flapping devices are spread over one on/off cycle (phase_s), so they do not
+    all drop off at the same moment.
+    """
+    slave_ids_by_model = {}
+    for device in devices:
+        slave_ids_by_model.setdefault(device.model_name, []).append(device.slave_id)
+
+    fault_by_slave_id = {}
+    for model_name, slave_ids in slave_ids_by_model.items():
+        offline_count = fault_plan.offline_count_by_model.get(model_name, 0)
+        flapping_count = fault_plan.flapping_count_by_model.get(model_name, 0)
+        if offline_count + flapping_count > len(slave_ids):
+            raise SystemExit(
+                f"{model_name}: {offline_count} offline + {flapping_count} flapping, "
+                f"but the bus has only {len(slave_ids)} of this model"
+            )
+        remaining_slave_ids = list(slave_ids)
+        for _ in range(offline_count):
+            fault_by_slave_id[remaining_slave_ids.pop()] = {"mode": "offline"}
+        for _ in range(flapping_count):
+            fault_by_slave_id[remaining_slave_ids.pop()] = {"mode": "flapping"}
+
+    flapping_slave_ids = sorted(slave_id for slave_id, fault in fault_by_slave_id.items() if fault["mode"] == "flapping")
+    timing = fault_plan.flapping_timing
+    cycle_s = timing.online_s + timing.offline_s
+    for position, slave_id in enumerate(flapping_slave_ids):
+        fault_by_slave_id[slave_id] = {
+            "mode": "flapping",
+            "online_s": timing.online_s,
+            "offline_s": timing.offline_s,
+            "phase_s": round(position * cycle_s / len(flapping_slave_ids), 1),
+        }
+
+    return [
+        LoadTestDevice(model_name=device.model_name, slave_id=device.slave_id, comm_fault=fault_by_slave_id.get(device.slave_id))
+        for device in devices
+    ]
+
+
 def render_simulator_site(devices, simulator_port):
     lines = ["# Polling load test, generated by bin/generate_load_test.py", "devices:"]
     for device in devices:
@@ -122,6 +216,9 @@ def render_simulator_site(devices, simulator_port):
             f"    slave_id: {device.slave_id}",
             f"    model_file: {MODEL_BY_NAME[device.model_name].simulator_model_file}",
         ]
+        if device.comm_fault is not None:
+            lines.append("    comm_fault:")
+            lines += [f"      {key}: {value}" for key, value in device.comm_fault.items()]
     return "\n".join(lines) + "\n"
 
 
@@ -146,6 +243,22 @@ def render_talos_modbus_device(devices, talos_port, baudrate):
             f"    slave_id: {device.slave_id}",
         ]
     return "\n".join(lines) + "\n"
+
+
+def talos_device_id(device):
+    """The id Talos gives the device in its logs: MODEL_SLAVEID."""
+    return f"{MODEL_BY_NAME[device.model_name].talos_model}_{device.slave_id}"
+
+
+def render_faulty_device_ids(devices):
+    return "".join(f"{talos_device_id(device)}\n" for device in devices if device.comm_fault is not None)
+
+
+def summarize_comm_faults(devices):
+    faulty_descriptions = [
+        f"{talos_device_id(device)} {device.comm_fault['mode']}" for device in devices if device.comm_fault is not None
+    ]
+    return ", ".join(faulty_descriptions) or "none"
 
 
 def summarize_mix(devices):
