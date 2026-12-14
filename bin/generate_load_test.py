@@ -175,8 +175,11 @@ def assign_comm_faults(devices, fault_plan):
     for device in devices:
         slave_ids_by_model.setdefault(device.model_name, []).append(device.slave_id)
 
+    # A model in the mix can get no devices at a small count; its faults must still be checked.
+    faulted_model_names = set(fault_plan.offline_count_by_model) | set(fault_plan.flapping_count_by_model)
     fault_by_slave_id = {}
-    for model_name, slave_ids in slave_ids_by_model.items():
+    for model_name in faulted_model_names:
+        slave_ids = slave_ids_by_model.get(model_name, [])
         offline_count = fault_plan.offline_count_by_model.get(model_name, 0)
         flapping_count = fault_plan.flapping_count_by_model.get(model_name, 0)
         if offline_count + flapping_count > len(slave_ids):

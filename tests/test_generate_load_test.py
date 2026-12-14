@@ -103,6 +103,17 @@ class GenerateLoadTestTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             generator.assign_comm_faults(devices, plan)
 
+    def test_fault_for_a_mix_model_that_got_no_devices_is_rejected(self):
+        devices = generator.assign_devices(1, {"ADTEK_CPM10": 1, "TECO_VFD": 1})
+        plan = generator.CommFaultPlan(
+            offline_count_by_model={},
+            flapping_count_by_model={"TECO_VFD": 1},
+            flapping_timing=generator.FlappingTiming(online_s=90, offline_s=60),
+        )
+
+        with self.assertRaises(SystemExit):
+            generator.assign_comm_faults(devices, plan)
+
     def test_fault_for_a_model_outside_the_mix_is_rejected(self):
         with self.assertRaises(SystemExit):
             generator.parse_fault_counts("TECO_VFD:1", {"ADTEK_CPM10": 1}, "--offline")
