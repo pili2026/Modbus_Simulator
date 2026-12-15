@@ -49,6 +49,16 @@ class GenerateLoadTestTest(unittest.TestCase):
         self.assertTrue(all(d["serial_port"] == "/tmp/ttyV1" for d in site["devices"]))
         self.assertTrue(all(d["port"] == "/tmp/ttyV0" for d in talos["devices"]))
 
+    def test_talos_bus_timeout_defaults_to_one_second_and_can_be_set(self):
+        devices = generator.assign_devices(1, {"TECO_VFD": 1})
+
+        default_talos = yaml.safe_load(generator.render_talos_modbus_device(devices, "/tmp/ttyV0", 9600))
+        short_talos = yaml.safe_load(generator.render_talos_modbus_device(devices, "/tmp/ttyV0", 9600, 0.5))
+
+        self.assertEqual(default_talos["buses"]["rtu0"]["timeout"], 1)
+        self.assertEqual(short_talos["buses"]["rtu0"]["timeout"], 0.5)
+        self.assertEqual(short_talos["devices"][0]["timeout"], 0.5)
+
     def test_offline_and_flapping_devices_are_the_last_of_their_model(self):
         devices = generator.assign_devices(8, {"TECO_VFD": 1, "ADTEK_CPM10": 1})
         plan = generator.CommFaultPlan(
